@@ -4309,6 +4309,93 @@ class tinyBLAS_PPC {
     const int nth;
 };
 #endif
+
+#if defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+struct q8_panel {
+    __m256i w[8];
+    __m256i bias;
+    __m256 scale;
+};
+
+static inline void pack_q8(q8_panel & p, const block_q8_0 * a, int64_t lda) {
+    __m256i x[8], y[8];
+    ggml_fp16_t d[8];
+    for (int i = 0; i < 8; ++i) {
+        x[i] = _mm256_loadu_si256((const __m256i *)a[i*lda].qs);
+        d[i] = a[i*lda].d;
+    }
+    p.scale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)d));
+    // Transpose 8 x 8 groups of four bytes. VNNI takes unsigned activations:
+    // (x + 128) * w - 128 * w = x * w. Compute the correction once per block.
+    for (int i = 0; i < 8; i += 2) {
+        y[i]   = _mm256_unpacklo_epi32(x[i], x[i+1]);
+        y[i+1] = _mm256_unpackhi_epi32(x[i], x[i+1]);
+    }
+    for (int i = 0; i < 8; i += 4) {
+        x[i]   = _mm256_unpacklo_epi64(y[i],   y[i+2]);
+        x[i+1] = _mm256_unpackhi_epi64(y[i],   y[i+2]);
+        x[i+2] = _mm256_unpacklo_epi64(y[i+1], y[i+3]);
+        x[i+3] = _mm256_unpackhi_epi64(y[i+1], y[i+3]);
+    }
+    __m256i sum = _mm256_setzero_si256();
+    for (int i = 0; i < 4; ++i) {
+        p.w[i]   = _mm256_permute2x128_si256(x[i], x[i+4], 0x20);
+        p.w[i+4] = _mm256_permute2x128_si256(x[i], x[i+4], 0x31);
+        sum = _mm256_dpbusd_avx_epi32(sum, _mm256_set1_epi8(-128), p.w[i]);
+        sum = _mm256_dpbusd_avx_epi32(sum, _mm256_set1_epi8(-128), p.w[i+4]);
+    }
+    p.bias = _mm256_sub_epi32(_mm256_setzero_si256(), sum);
+}
+
+// Four activation rows by eight outputs. Each lane accumulates a complete
+// 32-byte dot product before applying the two original Q8_0 scales.
+// A 32-block panel uses at most 10 KiB of per-thread stack, independent of K.
+static NOINLINE void mul_q8(int64_t n, int64_t k, const block_q8_0 * a, int64_t lda,
+                           const block_q8_0 * b, int64_t ldb, float * c, int64_t ldc) {
+    constexpr int rows = 4;
+    constexpr int depth = 32;
+    q8_panel panel[depth];
+    for (int64_t start = 0; start < k; start += depth) {
+        const int nk = (int) MIN(k-start, depth);
+        for (int i = 0; i < nk; ++i) {
+            pack_q8(panel[i], a+start+i, lda);
+        }
+        // Repeat the last activation for a partial tile, but only store valid rows.
+        for (int64_t j = 0; j < n; j += rows) {
+            __m256 acc[rows];
+            const block_q8_0 * x[rows];
+            for (int r = 0; r < rows; ++r) {
+                const int64_t t = MIN(j+r, n-1);
+                acc[r] = start == 0 ? _mm256_setzero_ps() : _mm256_loadu_ps(c+t*ldc);
+                x[r] = b+t*ldb+start;
+            }
+            for (int i = 0; i < nk; ++i) {
+                const q8_panel & p = panel[i];
+                __m256i dot[rows];
+                for (int r = 0; r < rows; ++r) {
+                    dot[r] = p.bias;
+                }
+                for (int l = 0; l < 8; ++l) {
+                    for (int r = 0; r < rows; ++r) {
+                        int32_t v;
+                        memcpy(&v, x[r][i].qs+4*l, 4);
+                        const __m256i u = _mm256_xor_si256(_mm256_set1_epi32(v), _mm256_set1_epi8(-128));
+                        dot[r] = _mm256_dpbusd_avx_epi32(dot[r], u, p.w[l]);
+                    }
+                }
+                for (int r = 0; r < rows; ++r) {
+                    __m256 d = _mm256_mul_ps(p.scale, _mm256_set1_ps(unhalf(x[r][i].d)));
+                    acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(dot[r]), acc[r]);
+                }
+            }
+            for (int r = 0; r < rows && j+r < n; ++r) {
+                _mm256_storeu_ps(c+(j+r)*ldc, acc[r]);
+            }
+        }
+    }
+}
+#endif
+
 } // namespace
 
 /**
@@ -4602,6 +4689,33 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     case GGML_TYPE_Q8_0: {
         if (Btype != GGML_TYPE_Q8_0)
            return false;
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        // Static tile ranges wait for the slowest core on hybrid CPUs.
+        // Keep a small panel of weights local for all the activation rows.
+        if (m >= 256 && m % 8 == 0 && n >= 16 && k >= 8) {
+            const int64_t rows = m >= 2048 && m % 16 == 0 ? 16 : 8;
+            if (params->ith == 0) {
+                ggml_threadpool_chunk_set(params->threadpool, params->nth);
+            }
+            ggml_barrier(params->threadpool);
+            for (int64_t job = params->ith; job < m/rows; job = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                const block_q8_0 * a = (const block_q8_0 *) A + job*rows*lda;
+                const block_q8_0 * b = (const block_q8_0 *) B;
+                float * c = (float *) C + job*rows;
+#if defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+                for (int64_t i = 0; i < rows; i += 8) {
+                    mul_q8(n, k, a+i*lda, lda, b, ldb, c+i, ldc);
+                }
+#else
+                tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{k, a, lda, b, ldb, c, ldc, 0, 1};
+                tb.matmul(rows, n);
+#endif
+            }
+            // No thread may reset the counter for the next matrix early.
+            ggml_barrier(params->threadpool);
+            return true;
+        }
+#endif
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
         tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{
             k, (const block_q8_0 *)A, lda,
