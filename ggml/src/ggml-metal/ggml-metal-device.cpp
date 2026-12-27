@@ -987,7 +987,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_out = has_tensor
+    // A 128x64 tile leaves too few groups for small projections. Stage
+    // 32x64 weights for a 32x32 output tile in the same amount of memory.
+    const bool small = has_tensor && !prec_f32 && !prec_bf16 && tsrc1 == GGML_TYPE_F32 &&
+        (tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_F16) && op->src[0]->ne[0] % 64 == 0 &&
+        op->ne[1] <= 256 && ggml_nelements(op) <= 1024*1024;
+
+    const bool bc_out = small ? (op->ne[0] % 32 != 0 || op->ne[1] % 32 != 0) : has_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
         : (op->ne[0] % 64  != 0 || op->ne[1] % 32  != 0);
 
@@ -999,7 +1005,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool use_tensor = has_tensor && !prec_f32;
 
-    const char * infix = use_tensor ? "_tensor" : "";
+    const char * infix = small ? "_tensor_small" : use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1022,10 +1028,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     }
 
     if (use_tensor) {
-        res.nr0 = NRA;
-        res.nr1 = NRB;
+        res.nr0 = small ? 32 : NRA;
+        res.nr1 = small ? 32 : NRB;
 
-        const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
+        const size_t smem_a = (small ? 32 * 64 : NRA * N_MM_NK_TOTAL) * sizeof(ggml_fp16_t);
         res.smem = smem_a;
     } else {
         res.nr0 = 64;
