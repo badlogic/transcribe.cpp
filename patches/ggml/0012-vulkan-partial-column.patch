@@ -1,0 +1,17 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 2d0ca69..a94b612 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6625,8 +6625,10 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
+         }
+     }
+
+-    // On RDNA, also split when n <= 64 only partly fills one tile column.
+-    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || (rdna && n <= 64))) {
++    // Also cover a partial tile column on NVIDIA. With large K, a single
++    // column of 128-wide tiles can leave most of the SMs idle.
++    const bool partial_n = (rdna && n <= 64) || (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && n >= 32);
++    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || partial_n)) {
+         // If k is 'large' and the SMs will fill less than halfway, use split_k.
+         uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
+         uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
