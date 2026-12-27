@@ -1,0 +1,30 @@
+diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
+index c5bcd76..4be7028 100644
+--- a/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -4759,7 +4759,8 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     case GGML_TYPE_Q8_0: {
+         if (Btype != GGML_TYPE_Q8_0)
+            return false;
+-#if (defined(__AVX2__) && !defined(__AVX512F__)) || (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
++#if (defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)) || \
++    (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
+         // Static tile ranges wait for the slowest core on hybrid CPUs.
+         // Keep a small panel of weights local for all the activation rows.
+         if (m >= 256 && m % 8 == 0 && n >= 16 && k >= 8) {
+@@ -4772,15 +4773,9 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+                 const block_q8_0 * a = (const block_q8_0 *) A + job*rows*lda;
+                 const block_q8_0 * b = (const block_q8_0 *) B;
+                 float * c = (float *) C + job*rows;
+-#if (defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)) || \
+-    (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
+                 for (int64_t i = 0; i < rows; i += 8) {
+                     mul_q8(n, k, a+i*lda, lda, b, ldb, c+i, ldc);
+                 }
+-#else
+-                tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{k, a, lda, b, ldb, c, ldc, 0, 1};
+-                tb.matmul(rows, n);
+-#endif
+             }
+             // No thread may reset the counter for the next matrix early.
+             ggml_barrier(params->threadpool);
