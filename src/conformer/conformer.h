@@ -152,9 +152,10 @@ struct BlockParams {
     int        d_model;
     int        n_head;
     int        conv_kernel;
-    ggml_type  kv_type;    // GGML_TYPE_COUNT = auto (f16 if quant, f32 if f32)
-    bool       use_flash;  // false -> manual mul_mat + soft_max + mul_mat
+    ggml_type  kv_type;                        // GGML_TYPE_COUNT = auto (f16 if quant, f32 if f32)
+    bool       use_flash;                      // false -> manual mul_mat + soft_max + mul_mat
     ConvPolicy policy;
+    bool       keep_split_flash_mask = false;  // retain per-head matmuls for numerical parity
 
     // Local attention window. -1 / -1 = full attention (default).
     // Semantics depend on att_context_style below.

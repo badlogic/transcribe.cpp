@@ -598,6 +598,10 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         // the relative-position mask to F16. Parakeet has no attention decoder.
         bool enc_use_flash = true, dec_use_flash = false;
         transcribe::flash::apply_env_overrides(enc_use_flash, dec_use_flash);
+        // CUDA uses a different matmul reduction for batched heads. Keep
+        // the original per-head masks there for greedy decode parity.
+        bparams.keep_split_flash_mask = backend_name != nullptr && std::strstr(backend_name, "CUDA") != nullptr;
+
         bparams.use_flash          = enc_use_flash;
         bparams.policy             = policy;
         bparams.att_context_left   = band_covers_all ? -1 : hp.enc_att_context_left;

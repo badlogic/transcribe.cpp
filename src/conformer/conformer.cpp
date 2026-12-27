@@ -843,7 +843,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     // Above 16 MiB of F32 scores, keep the full-attention flash path bounded
     // by projecting and narrowing one head at a time.
     const bool    split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr &&
-                                     pos_len * T_q * n_head * B > 4 * 1024 * 1024;
+                                     (params.keep_split_flash_mask || pos_len * T_q * n_head * B > 4 * 1024 * 1024);
     ggml_tensor * matrix_bd        = nullptr;
     if (split_flash_mask) {
         for (int h = 0; h < n_head; ++h) {
