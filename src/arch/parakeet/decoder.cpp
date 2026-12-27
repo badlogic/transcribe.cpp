@@ -6,7 +6,7 @@
 // Decode weights are uploaded to resident ggml tensors at load and the
 // host fp32 mirrors then freed.
 //
-// Numerical note: ggml's reduction order differs slightly from a naive
+// Numerical note (default fp32 decoder): ggml's reduction order differs slightly from a naive
 // host loop, so per-step values drift ~1e-7 vs the reference; over an
 // utterance this stays within ~1e-4 and the greedy transcript is
 // unchanged.
@@ -16,6 +16,7 @@
 #include "parakeet.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
+#include "transcribe-env.h"
 #include "transcribe-log.h"
 #include "weights.h"
 
@@ -110,12 +111,35 @@ bool read_tensor_to_f32(const ggml_tensor * t, std::vector<float> & out) {
     return true;
 }
 
-// Make the joint network's weights resident as fp32 ggml tensors on the
-// model: enc / pred / out projections. Built once at load. out_w is
-// dequantized from the model tensor src_out_w; the rest come from the
-// host mirrors, freed here once uploaded. On failure frees partial state
-// and returns false (w_ready stays false → hard decode error).
-bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
+// Keep Q8_0 weights in their original blocks for repeated matrix-vector
+// products only when requested. ggml also quantizes the input to each dot
+// product, so this is not numerically equivalent to the fp32 decoder.
+static ggml_type decoder_matrix_type(const ggml_tensor * src, bool use_q8) {
+    return use_q8 && src->type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+}
+
+static bool upload_decoder_matrix(const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_are_same_shape(src, dst)) {
+        return false;
+    }
+    if (dst->type == GGML_TYPE_Q8_0) {
+        if (!ggml_are_same_stride(src, dst)) {
+            return false;
+        }
+        ggml_backend_tensor_copy(src, dst);
+        return true;
+    }
+    std::vector<float> tmp;
+    if (!read_tensor_to_f32(src, tmp)) {
+        return false;
+    }
+    ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(float));
+    return true;
+}
+
+// Make the joint projections resident once at load. Only the large
+// vocabulary projection is eligible for the optional Q8_0 path.
+bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w, bool use_q8) {
     const int joint_h = j.joint_h;
     const int joint_n = j.joint_n;
 
@@ -163,7 +187,7 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
     j.g_enc_b  = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
     j.g_pred_w = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, j.pred_hidden, joint_h);
     j.g_pred_b = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
-    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, joint_h, joint_n);
+    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, decoder_matrix_type(src_out_w, use_q8), joint_h, joint_n);
     j.gw_b     = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_n);
 
     j.w_buf = ggml_backend_alloc_ctx_tensors(j.w_ctx, j.w_backend);
@@ -171,13 +195,8 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
         return fail();
     }
 
-    // out_w: dequantize the model tensor to fp32 once.
-    {
-        std::vector<float> tmp;
-        if (!read_tensor_to_f32(src_out_w, tmp)) {
-            return fail();
-        }
-        ggml_backend_tensor_set(j.gw_w, tmp.data(), 0, tmp.size() * sizeof(float));
+    if (!upload_decoder_matrix(src_out_w, j.gw_w)) {
+        return fail();
     }
     // The rest come from the host mirrors.
     ggml_backend_tensor_set(j.g_enc_w, j.enc_w.data(), 0, j.enc_w.size() * sizeof(float));
@@ -197,12 +216,12 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
     return true;
 }
 
-// Make the predictor LSTM weights resident as fp32 ggml tensors for the
+// Make the predictor LSTM weights resident as ggml tensors for the
 // per-call PredGraph. Built once at load. ne is [pred_hidden, 4*pred_hidden]
 // for Wx/Wh (row-major [4*H, H] host bytes as a mul_mat operand) and
 // [4*pred_hidden] for the bias. On failure frees partial state and returns
 // false (lstm_ready stays false → hard decode error).
-bool build_pred_weights(HostPredictor & p) {
+bool build_pred_weights(HostPredictor & p, const ParakeetPredictor & src, bool use_q8) {
     const int H      = p.pred_hidden;
     const int four_H = 4 * H;
     const int L      = static_cast<int>(p.lstm.size());
@@ -250,8 +269,8 @@ bool build_pred_weights(HostPredictor & p) {
 
     for (int l = 0; l < L; ++l) {
         auto & lh = p.lstm[l];
-        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
-        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
+        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, decoder_matrix_type(src.lstm[l].Wx, use_q8), H, four_H);
+        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, decoder_matrix_type(src.lstm[l].Wh, use_q8), H, four_H);
         lh.g_b    = ggml_new_tensor_1d(p.lstm_w_ctx, GGML_TYPE_F32, four_H);
     }
 
@@ -262,12 +281,11 @@ bool build_pred_weights(HostPredictor & p) {
 
     for (int l = 0; l < L; ++l) {
         auto & lh = p.lstm[l];
-        ggml_backend_tensor_set(lh.g_Wx, lh.Wx.data(), 0, lh.Wx.size() * sizeof(float));
-        ggml_backend_tensor_set(lh.g_Wh, lh.Wh.data(), 0, lh.Wh.size() * sizeof(float));
+        if (!upload_decoder_matrix(src.lstm[l].Wx, lh.g_Wx) || !upload_decoder_matrix(src.lstm[l].Wh, lh.g_Wh)) {
+            return fail();
+        }
         ggml_backend_tensor_set(lh.g_b, lh.b.data(), 0, lh.b.size() * sizeof(float));
         // Host mirrors now resident in ggml — release them.
-        std::vector<float>().swap(lh.Wx);
-        std::vector<float>().swap(lh.Wh);
         std::vector<float>().swap(lh.b);
     }
 
@@ -695,19 +713,14 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
     for (int i = 0; i < hp.pred_n_layers; ++i) {
         const auto & lw = w.predictor.lstm[i];
         auto &       lh = out.predictor.lstm[i];
-        if (!read_tensor_to_f32(lw.Wx, lh.Wx)) {
-            return TRANSCRIBE_ERR_GGUF;
-        }
-        if (!read_tensor_to_f32(lw.Wh, lh.Wh)) {
-            return TRANSCRIBE_ERR_GGUF;
-        }
         if (!read_tensor_to_f32(lw.b, lh.b)) {
             return TRANSCRIBE_ERR_GGUF;
         }
 
         const size_t gates    = static_cast<size_t>(4 * hp.pred_hidden);
         const size_t mat_size = gates * static_cast<size_t>(hp.pred_hidden);
-        if (lh.Wx.size() != mat_size || lh.Wh.size() != mat_size) {
+        if (lw.Wx == nullptr || lw.Wh == nullptr || static_cast<size_t>(ggml_nelements(lw.Wx)) != mat_size ||
+            static_cast<size_t>(ggml_nelements(lw.Wh)) != mat_size) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: pred.lstm.%d Wx/Wh wrong size", i);
             return TRANSCRIBE_ERR_GGUF;
         }
@@ -719,7 +732,8 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
 
     // Make the predictor LSTM weights resident. Fatal: a failure means
     // the model cannot decode — fail fast at load.
-    if (!build_pred_weights(out.predictor)) {
+    const bool use_q8 = transcribe::env::flag("TRANSCRIBE_PARAKEET_Q8_DECODER");
+    if (!build_pred_weights(out.predictor, w.predictor, use_q8)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: predictor ggml weight build failed");
         return TRANSCRIBE_ERR_BACKEND;
     }
@@ -732,7 +746,7 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
     out.joint.activation  = hp.joint_activation;
 
     // enc/pred/out_b are mirrored to host fp32; out_w is NOT mirrored
-    // here (build_joint_weight dequantizes it from the model tensor).
+    // here (build_joint_weight uploads it from the model tensor).
     if (!read_tensor_to_f32(w.joint.enc_w, out.joint.enc_w)) {
         return TRANSCRIBE_ERR_GGUF;
     }
@@ -749,7 +763,7 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
         return TRANSCRIBE_ERR_GGUF;
     }
 
-    // Make the joint weights resident as fp32 ggml tensors. Fatal: a
+    // Make the joint weights resident as ggml tensors. Fatal: a
     // failure means the model cannot decode — fail fast at load.
     if (w.joint.out_w == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint out_w missing");
@@ -762,7 +776,7 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
                 out.joint.joint_h, out.joint.joint_n);
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (!build_joint_weight(out.joint, w.joint.out_w)) {
+    if (!build_joint_weight(out.joint, w.joint.out_w, use_q8)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint ggml weight build failed");
         return TRANSCRIBE_ERR_BACKEND;
     }
