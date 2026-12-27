@@ -839,11 +839,11 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
                             /*offset=*/(T_q - 1) * scores->nb[0]);
     };
 
-    // A full-attention flash mask has an independent relative-position
-    // matmul for each head. Build and narrow those one head at a time so
-    // the allocator never needs the [2*T-1, T, H] F32 result at once.
-    // Masked/local cases retain the common path below.
-    const bool    split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr;
+    // Batch the heads for small masks, avoiding a chain of growing concats.
+    // Above 16 MiB of F32 scores, keep the full-attention flash path bounded
+    // by projecting and narrowing one head at a time.
+    const bool    split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr &&
+                                     pos_len * T_q * n_head * B > 4 * 1024 * 1024;
     ggml_tensor * matrix_bd        = nullptr;
     if (split_flash_mask) {
         for (int h = 0; h < n_head; ++h) {
