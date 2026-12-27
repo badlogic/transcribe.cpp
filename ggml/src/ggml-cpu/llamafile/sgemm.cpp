@@ -4347,6 +4347,39 @@ static inline void pack_q8(q8_panel & p, const block_q8_0 * a, int64_t lda) {
     p.bias = _mm256_sub_epi32(_mm256_setzero_si256(), sum);
 }
 
+#elif defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__)
+struct q8_panel {
+    int8x16_t w[8][2];
+    float32x4_t scale[2];
+};
+
+static inline void pack_q8(q8_panel & p, const block_q8_0 * a, int64_t lda) {
+    for (int v = 0; v < 2; ++v) {
+        float d[4];
+        for (int r = 0; r < 4; ++r) {
+            d[r] = unhalf(a[(v*4+r)*lda].d);
+        }
+        p.scale[v] = vld1q_f32(d);
+        for (int l = 0; l < 8; l += 4) {
+            int32x4_t x[4];
+            for (int r = 0; r < 4; ++r) {
+                x[r] = vreinterpretq_s32_s8(vld1q_s8(a[(v*4+r)*lda].qs + 4*l));
+            }
+            const int32x4x2_t t0 = vzipq_s32(x[0], x[2]);
+            const int32x4x2_t t1 = vzipq_s32(x[1], x[3]);
+            for (int j = 0; j < 2; ++j) {
+                const int32x4x2_t t = vzipq_s32(t0.val[j], t1.val[j]);
+                p.w[l+2*j  ][v] = vreinterpretq_s8_s32(t.val[0]);
+                p.w[l+2*j+1][v] = vreinterpretq_s8_s32(t.val[1]);
+            }
+        }
+    }
+}
+
+#endif
+
+#if (defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)) || \
+    (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
 // Four activation rows by eight outputs. Each lane accumulates a complete
 // 32-byte dot product before applying the two original Q8_0 scales.
 // A 32-block panel uses at most 10 KiB of per-thread stack, independent of K.
@@ -4362,6 +4395,7 @@ static NOINLINE void mul_q8(int64_t n, int64_t k, const block_q8_0 * a, int64_t 
         }
         // Repeat the last activation for a partial tile, but only store valid rows.
         for (int64_t j = 0; j < n; j += rows) {
+#if defined(__AVXVNNI__)
             __m256 acc[rows];
             const block_q8_0 * x[rows];
             for (int r = 0; r < rows; ++r) {
@@ -4391,6 +4425,42 @@ static NOINLINE void mul_q8(int64_t n, int64_t k, const block_q8_0 * a, int64_t 
             for (int r = 0; r < rows && j+r < n; ++r) {
                 _mm256_storeu_ps(c+(j+r)*ldc, acc[r]);
             }
+#else
+            float32x4_t acc[rows][2];
+            const block_q8_0 * x[rows];
+            for (int r = 0; r < rows; ++r) {
+                const int64_t t = MIN(j+r, n-1);
+                for (int v = 0; v < 2; ++v) {
+                    acc[r][v] = start == 0 ? vdupq_n_f32(0) : vld1q_f32(c+t*ldc+4*v);
+                }
+                x[r] = b+t*ldb+start;
+            }
+            for (int i = 0; i < nk; ++i) {
+                const q8_panel & p = panel[i];
+                int32x4_t dot[rows][2] = {};
+                for (int l = 0; l < 8; l += 4) {
+                    for (int r = 0; r < rows; ++r) {
+                        const int8x16_t u = vld1q_s8(x[r][i].qs+4*l);
+                        for (int v = 0; v < 2; ++v) {
+                            dot[r][v] = vdotq_laneq_s32(dot[r][v], p.w[l  ][v], u, 0);
+                            dot[r][v] = vdotq_laneq_s32(dot[r][v], p.w[l+1][v], u, 1);
+                            dot[r][v] = vdotq_laneq_s32(dot[r][v], p.w[l+2][v], u, 2);
+                            dot[r][v] = vdotq_laneq_s32(dot[r][v], p.w[l+3][v], u, 3);
+                        }
+                    }
+                }
+                for (int r = 0; r < rows; ++r) {
+                    for (int v = 0; v < 2; ++v) {
+                        float32x4_t d = vmulq_n_f32(p.scale[v], unhalf(x[r][i].d));
+                        acc[r][v] = vfmaq_f32(acc[r][v], d, vcvtq_f32_s32(dot[r][v]));
+                    }
+                }
+            }
+            for (int r = 0; r < rows && j+r < n; ++r) {
+                vst1q_f32(c+(j+r)*ldc,   acc[r][0]);
+                vst1q_f32(c+(j+r)*ldc+4, acc[r][1]);
+            }
+#endif
         }
     }
 }
@@ -4689,7 +4759,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     case GGML_TYPE_Q8_0: {
         if (Btype != GGML_TYPE_Q8_0)
            return false;
-#if defined(__AVX2__) && !defined(__AVX512F__)
+#if (defined(__AVX2__) && !defined(__AVX512F__)) || (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
         // Static tile ranges wait for the slowest core on hybrid CPUs.
         // Keep a small panel of weights local for all the activation rows.
         if (m >= 256 && m % 8 == 0 && n >= 16 && k >= 8) {
@@ -4702,7 +4772,8 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 const block_q8_0 * a = (const block_q8_0 *) A + job*rows*lda;
                 const block_q8_0 * b = (const block_q8_0 *) B;
                 float * c = (float *) C + job*rows;
-#if defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+#if (defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)) || \
+    (defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__))
                 for (int64_t i = 0; i < rows; i += 8) {
                     mul_q8(n, k, a+i*lda, lda, b, ldb, c+i, ldc);
                 }
